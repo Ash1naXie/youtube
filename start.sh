@@ -22,13 +22,8 @@ if ! command -v uv >/dev/null 2>&1; then
   exit 1
 fi
 
-if [[ ! -f .env ]]; then
-  echo "Missing $PROJECT_DIR/.env; copy .env.example and configure it before starting." >&2
-  exit 1
-fi
-
-# Dependencies belong in the project virtual environment, not in .env.  Keeping
-# the location explicit makes the worker and API use exactly the same packages.
+# Keeping dependencies in the project virtual environment makes the worker and
+# API use exactly the same packages.
 export UV_PROJECT_ENVIRONMENT="${UV_PROJECT_ENVIRONMENT:-$PROJECT_DIR/.venv}"
 export PYTHONUNBUFFERED=1
 
@@ -50,19 +45,19 @@ if [[ ! -x "$PYTHON_BIN" || ! -x "$UVICORN_BIN" || ! -x "$WORKER_BIN" ]]; then
 fi
 
 # Fail before backgrounding services when the deployment has an incomplete
-# database/API/Secret Manager configuration.  The command intentionally never
+# database/API configuration.  The command intentionally never
 # prints a key or connection string.
 if ! "$PYTHON_BIN" -c '
-from youtube_crypto.config.config import YouTubeCryptoSettings
 from pathlib import Path
+from youtube_crypto.config.config import YouTubeCryptoSettings, resolve_gemini_api_key
 settings = YouTubeCryptoSettings.from_env()
 _ = settings.youtube_data_api_keys
-_ = settings.resolved_youtube_gemini_api_key
+resolve_gemini_api_key(settings)
 if not Path("point_of_view_llm.txt").is_file():
     raise RuntimeError("point_of_view_llm.txt is missing")
-print("Configuration and Gemini Secret Manager access verified.")
+print("Startup configuration verified.")
 '; then
-  echo "Startup preflight failed; check .env and Secret Manager credentials." >&2
+  echo "Startup preflight failed; check the database and API environment variables." >&2
   exit 1
 fi
 

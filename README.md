@@ -30,29 +30,23 @@ uv sync
 
 ### 2. 环境配置
 
-复制配置模板并编辑：
-
-```bash
-cp .env.example .env
-```
-
-编辑 `.env` 文件，配置以下必需变量（Doris/MySQL 连接字符串示例：`mysql://user:password@host:port/database`，如果密码中包含 `@` 请 URL 编码成 `%40`）：
+在启动程序的环境中设置以下变量。Gemini 直接使用进程环境中的 `YOUTUBE_GEMINI_API_KEY`，无需服务账号 JSON 或 Secret Manager。其余变量也可从本地 `.env` 加载，同名环境变量优先。Doris/MySQL 连接密码里的 `@` 在 URL 中应编码为 `%40`。
 
 ```bash
 # YouTube Data API v3 密钥
 # 获取地址：https://console.cloud.google.com/apis/credentials
-YOUTUBE_DATA_API_KEY=your_youtube_api_key_here
+export YOUTUBE_DATA_API_KEY=your_youtube_api_key_here
 
 # Gemini API 密钥
 # 获取地址：https://aistudio.google.com/app/apikey
-YOUTUBE_GEMINI_API_KEY=your_gemini_api_key_here
+export YOUTUBE_GEMINI_API_KEY=your_gemini_api_key_here
 
 # Doris/MySQL 数据库连接
-DATABASE_URL=mysql://user:password@host:3306/database_name
+export DATABASE_URL=mysql://user:password@host:3306/database_name
 
 # 可选：数据库连接池配置
-DB_MIN_POOL_SIZE=2
-DB_MAX_POOL_SIZE=10
+export DB_MIN_POOL_SIZE=2
+export DB_MAX_POOL_SIZE=10
 ```
 
 ### 3. 初始化数据库

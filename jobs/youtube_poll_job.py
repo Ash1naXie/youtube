@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from ..config.config import (
     ANALYSIS_BATCH_SIZE,
     YouTubeCryptoSettings,
+    resolve_gemini_api_key,
 )
 from ..repositories import (
     ResearchViewpointRepository,
@@ -117,6 +118,7 @@ async def run_polling_iteration() -> None:
     - Persist analysis results
     """
     settings = YouTubeCryptoSettings.from_env()
+    resolve_gemini_api_key(settings)
     db_pool = await _get_db_pool()
     tp_strategy_pool = await _get_tp_strategy_db_pool(settings)
 

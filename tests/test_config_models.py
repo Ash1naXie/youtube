@@ -1,4 +1,39 @@
-from youtube_crypto.config.config import GEMINI_MODEL_NAME, YouTubeCryptoSettings
+import pytest
+
+from youtube_crypto.config.config import (
+    GEMINI_MODEL_NAME,
+    YouTubeCryptoSettings,
+    resolve_gemini_api_key,
+)
+
+
+def test_gemini_uses_environment_key_without_credentials_file(monkeypatch, tmp_path):
+    monkeypatch.setenv("YOUTUBE_DATA_API_KEY", "yt")
+    monkeypatch.setenv("YOUTUBE_GEMINI_API_KEY", "  direct-test-key  ")
+    monkeypatch.setenv("DATABASE_URL", "mysql://u:p@localhost:9030/public_data")
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(tmp_path / "missing.json"))
+
+    settings = YouTubeCryptoSettings(_env_file=None)
+
+    assert resolve_gemini_api_key(settings) == "direct-test-key"
+    assert "direct-test-key" not in repr(settings)
+
+
+@pytest.mark.parametrize("api_key", [None, "  "])
+def test_gemini_requires_nonempty_environment_key(monkeypatch, tmp_path, api_key):
+    monkeypatch.setenv("YOUTUBE_DATA_API_KEY", "yt")
+    monkeypatch.setenv("DATABASE_URL", "mysql://u:p@localhost:9030/public_data")
+    if api_key is None:
+        monkeypatch.delenv("YOUTUBE_GEMINI_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("YOUTUBE_GEMINI_API_KEY", api_key)
+
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("YOUTUBE_GEMINI_API_KEY=dotenv-test-key\n", encoding="utf-8")
+    settings = YouTubeCryptoSettings(_env_file=dotenv)
+
+    with pytest.raises(RuntimeError, match="YOUTUBE_GEMINI_API_KEY"):
+        resolve_gemini_api_key(settings)
 
 
 def test_default_models_are_flash_lite(monkeypatch):
@@ -8,7 +43,7 @@ def test_default_models_are_flash_lite(monkeypatch):
     monkeypatch.delenv("YOUTUBE_GEMINI_MODEL", raising=False)
     monkeypatch.delenv("YOUTUBE_TRANSCRIBE_MODEL", raising=False)
 
-    settings = YouTubeCryptoSettings.from_env()
+    settings = YouTubeCryptoSettings(_env_file=None)
 
     assert settings.gemini_model == "gemini-2.5-flash"
     assert settings.transcription_model == "gemini-2.5-flash-lite"

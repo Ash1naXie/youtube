@@ -5,7 +5,7 @@ import asyncio
 import logging
 from datetime import date, datetime, timedelta, timezone
 
-from ..config.config import YouTubeCryptoSettings
+from ..config.config import YouTubeCryptoSettings, resolve_gemini_api_key
 from ..models import YouTubeVideo
 from ..repositories import ResearchViewpointRepository, TpStrategyRepository
 from ..services import ViewpointExtractionService
@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 async def run_viewpoint_backfill(analysis_date: date) -> tuple[int, int]:
     """Process unhandled analyses for one UTC date; returns (videos, viewpoints)."""
     settings = YouTubeCryptoSettings.from_env()
+    resolve_gemini_api_key(settings)
     pool = await settings.create_db_pool()
     tp_strategy_pool = (
         await settings.create_tp_strategy_db_pool() if settings.tp_strategy_enabled else None
@@ -79,6 +80,7 @@ async def _run_batched_viewpoint_backfill(
     resume from the remaining sources after an interruption.
     """
     settings = YouTubeCryptoSettings.from_env()
+    resolve_gemini_api_key(settings)
     pool = await settings.create_db_pool()
     tp_strategy_pool = (
         await settings.create_tp_strategy_db_pool() if settings.tp_strategy_enabled else None

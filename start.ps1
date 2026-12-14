@@ -98,9 +98,6 @@ function Show-Status {
     }
 }
 
-if (-not (Test-Path -LiteralPath (Join-Path $ProjectDir ".env"))) {
-    throw "Missing $ProjectDir\.env"
-}
 if (-not (Test-Path -LiteralPath $WorkerBin) -or -not (Test-Path -LiteralPath $UvicornBin)) {
     throw "Missing project executables. Run uv sync --frozen in $ProjectDir first."
 }

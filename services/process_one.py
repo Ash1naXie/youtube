@@ -11,7 +11,7 @@ import inspect
 import logging
 from typing import Any, Callable, Dict, Optional
 
-from ..config.config import YouTubeCryptoSettings
+from ..config.config import YouTubeCryptoSettings, resolve_gemini_api_key
 from ..jobs.youtube_poll_job import ANALYSIS_VERSION
 from ..repositories import TranscriptRepository, VideoAnalysisRepository
 from ..services.analysis_service import VideoAnalysisService
@@ -64,6 +64,7 @@ async def _maybe_await(value: Any) -> Any:
 
 async def _build_real_deps() -> Dict[str, Callable[..., Any]]:
     settings = YouTubeCryptoSettings.from_env()
+    resolve_gemini_api_key(settings)
     pool = await _get_db_pool()
 
     fetch_service = YouTubeFetchService(

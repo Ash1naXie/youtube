@@ -1,14 +1,9 @@
-import base64
-import binascii
 import os
-from functools import cached_property
-from pathlib import Path
-from typing import Any, Optional
 import re
+from pathlib import Path
+from typing import Optional
 
 import aiomysql
-from google.auth.transport.requests import AuthorizedSession
-from google.oauth2 import service_account
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -21,17 +16,6 @@ class YouTubeCryptoSettings(BaseSettings):
     """
 
     youtube_data_api_key: str = Field(..., alias="YOUTUBE_DATA_API_KEY")
-    # Legacy fallback only. Production Gemini credentials are retrieved from
-    # Secret Manager, so this value need not (and should not) be in .env.
-    youtube_gemini_api_key: Optional[str] = Field(default=None, alias="YOUTUBE_GEMINI_API_KEY")
-    gemini_secret_resource: Optional[str] = Field(
-        default="projects/26425377297/secrets/predx-key/versions/2",
-        alias="YOUTUBE_GEMINI_SECRET_RESOURCE",
-    )
-    gemini_secret_credentials_path: Optional[Path] = Field(
-        default=None,
-        alias="YOUTUBE_GEMINI_SECRET_CREDENTIALS_PATH",
-    )
 
     # Database configuration
     # `DATABASE_URL` is retained for existing deployments.  Newer deployments
@@ -98,6 +82,11 @@ class YouTubeCryptoSettings(BaseSettings):
         return cls()
 
     @property
+    def youtube_gemini_api_key(self) -> Optional[str]:
+        """Read the Gemini key from the process environment only."""
+        return os.getenv("YOUTUBE_GEMINI_API_KEY")
+
+    @property
     def youtube_data_api_keys(self) -> tuple[str, ...]:
         """Return one or more Data API keys configured as a comma-separated list."""
         keys = tuple(
@@ -106,62 +95,6 @@ class YouTubeCryptoSettings(BaseSettings):
         if not keys:
             raise ValueError("YOUTUBE_DATA_API_KEY must contain at least one API key")
         return keys
-
-    @property
-    def _gemini_secret_credentials_file(self) -> Path:
-        """Return the service-account file used only to read Secret Manager."""
-        if self.gemini_secret_credentials_path:
-            return self.gemini_secret_credentials_path
-
-        application_credentials = os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
-        if application_credentials:
-            return Path(application_credentials)
-
-        return Path(__file__).parent.parent / "predx-secret-manager.json"
-
-    @cached_property
-    def resolved_youtube_gemini_api_key(self) -> str:
-        """Fetch and cache the Gemini API key without persisting it locally."""
-        if not self.gemini_secret_resource:
-            if self.youtube_gemini_api_key:
-                return self.youtube_gemini_api_key
-            raise RuntimeError(
-                "Set YOUTUBE_GEMINI_SECRET_RESOURCE or provide the legacy "
-                "YOUTUBE_GEMINI_API_KEY"
-            )
-
-        credentials_file = self._gemini_secret_credentials_file
-        if not credentials_file.is_file():
-            raise RuntimeError(
-                "Gemini Secret Manager credentials file is missing. Set "
-                "YOUTUBE_GEMINI_SECRET_CREDENTIALS_PATH or "
-                "GOOGLE_APPLICATION_CREDENTIALS."
-            )
-
-        credentials = service_account.Credentials.from_service_account_file(
-            str(credentials_file),
-            scopes=["https://www.googleapis.com/auth/cloud-platform"],
-        )
-        session = AuthorizedSession(credentials)
-        response = session.get(
-            f"https://secretmanager.googleapis.com/v1/{self.gemini_secret_resource}:access",
-            timeout=20,
-        )
-        if response.status_code != 200:
-            raise RuntimeError(
-                "Unable to access the Gemini API key from Secret Manager "
-                f"(HTTP {response.status_code})."
-            )
-
-        try:
-            encoded = response.json()["payload"]["data"]
-            secret = base64.b64decode(encoded, validate=True).decode("utf-8").strip()
-        except (KeyError, TypeError, ValueError, binascii.Error, UnicodeDecodeError) as exc:
-            raise RuntimeError("Secret Manager returned an invalid Gemini API key payload.") from exc
-
-        if not secret:
-            raise RuntimeError("Secret Manager returned an empty Gemini API key.")
-        return secret
 
     @model_validator(mode="after")
     def validate_database_connection(self) -> "YouTubeCryptoSettings":
@@ -331,9 +264,12 @@ class YouTubeCryptoSettings(BaseSettings):
         }
 
 
-def resolve_gemini_api_key(settings: Any) -> str:
-    """Resolve Secret Manager credentials while remaining compatible with test fakes."""
-    return getattr(settings, "resolved_youtube_gemini_api_key", settings.youtube_gemini_api_key)
+def resolve_gemini_api_key(settings: YouTubeCryptoSettings) -> str:
+    """Return the configured Gemini key for jobs that call Gemini."""
+    api_key = (settings.youtube_gemini_api_key or "").strip()
+    if not api_key:
+        raise RuntimeError("Set YOUTUBE_GEMINI_API_KEY to use Gemini.")
+    return api_key
 
 
 # Hard-coded constants (not configurable via env)
