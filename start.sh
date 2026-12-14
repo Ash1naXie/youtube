@@ -44,6 +44,15 @@ if [[ ! -x "$PYTHON_BIN" || ! -x "$UVICORN_BIN" || ! -x "$WORKER_BIN" ]]; then
   exit 1
 fi
 
+# Pass a local deployment key to the child processes as an environment variable.
+if [[ -z "${YOUTUBE_GEMINI_API_KEY:-}" && -f .env.local ]]; then
+  IFS= read -r YOUTUBE_GEMINI_API_KEY < <("$PYTHON_BIN" -c '
+from dotenv import dotenv_values
+print((dotenv_values(".env.local", interpolate=False).get("YOUTUBE_GEMINI_API_KEY") or "").strip())
+')
+  export YOUTUBE_GEMINI_API_KEY
+fi
+
 # Fail before backgrounding services when the deployment has an incomplete
 # database/API configuration.  The command intentionally never
 # prints a key or connection string.

@@ -49,6 +49,8 @@ export DB_MIN_POOL_SIZE=2
 export DB_MAX_POOL_SIZE=10
 ```
 
+使用 `./start.sh` 启动时，也可在项目根目录的 `.env.local` 中设置 `YOUTUBE_GEMINI_API_KEY`。启动脚本会将其传给服务进程，同名进程环境变量优先。
+
 ### 3. 初始化数据库
 
 当前仓库附带的是 PostgreSQL 示例 schema（`doc/20251121_youtube_crypto_schema.sql`）。请根据 Doris 语法创建等价的表：
