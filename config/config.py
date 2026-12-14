@@ -1,4 +1,3 @@
-import os
 import re
 from pathlib import Path
 from typing import Optional
@@ -6,6 +5,9 @@ from typing import Optional
 import aiomysql
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+_PACKAGE_ROOT = Path(__file__).parent.parent
 
 
 class YouTubeCryptoSettings(BaseSettings):
@@ -16,6 +18,9 @@ class YouTubeCryptoSettings(BaseSettings):
     """
 
     youtube_data_api_key: str = Field(..., alias="YOUTUBE_DATA_API_KEY")
+    youtube_gemini_api_key: Optional[str] = Field(
+        default=None, alias="YOUTUBE_GEMINI_API_KEY", repr=False
+    )
 
     # Database configuration
     # `DATABASE_URL` is retained for existing deployments.  Newer deployments
@@ -70,21 +75,16 @@ class YouTubeCryptoSettings(BaseSettings):
     transcribe_max_attempts: int = Field(default=3, alias="YOUTUBE_TRANSCRIBE_MAX_ATTEMPTS")
 
     model_config = SettingsConfigDict(
-        # Use .env in the youtube_crypto package root
-        env_file=str(Path(__file__).parent.parent / ".env"),
+        env_file=(_PACKAGE_ROOT / ".env", _PACKAGE_ROOT / ".env.local"),
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     @classmethod
     def from_env(cls) -> "YouTubeCryptoSettings":
         return cls()
-
-    @property
-    def youtube_gemini_api_key(self) -> Optional[str]:
-        """Read the Gemini key from the process environment only."""
-        return os.getenv("YOUTUBE_GEMINI_API_KEY")
 
     @property
     def youtube_data_api_keys(self) -> tuple[str, ...]:

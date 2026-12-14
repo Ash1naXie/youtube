@@ -30,26 +30,24 @@ uv sync
 
 ### 2. 环境配置
 
-在启动程序的环境中设置以下变量。Gemini 直接使用进程环境中的 `YOUTUBE_GEMINI_API_KEY`，无需服务账号 JSON 或 Secret Manager。其余变量也可从本地 `.env` 加载，同名环境变量优先。Doris/MySQL 连接密码里的 `@` 在 URL 中应编码为 `%40`。
+程序启动时自动读取项目根目录的 `.env` 和 `.env.local`。同名变量依次以进程环境、`.env.local` 和 `.env` 为准。仓库已跟踪 `.env`，实际 Gemini Key 请放到 Git 忽略的 `.env.local`。Gemini 直接使用 `YOUTUBE_GEMINI_API_KEY`，无需服务账号 JSON 或 Secret Manager。Doris/MySQL 连接密码里的 `@` 在 URL 中应编码为 `%40`。
 
-```bash
+```dotenv
 # YouTube Data API v3 密钥
 # 获取地址：https://console.cloud.google.com/apis/credentials
-export YOUTUBE_DATA_API_KEY=your_youtube_api_key_here
+YOUTUBE_DATA_API_KEY=your_youtube_api_key_here
 
 # Gemini API 密钥
 # 获取地址：https://aistudio.google.com/app/apikey
-export YOUTUBE_GEMINI_API_KEY=your_gemini_api_key_here
+YOUTUBE_GEMINI_API_KEY=your_gemini_api_key_here
 
 # Doris/MySQL 数据库连接
-export DATABASE_URL=mysql://user:password@host:3306/database_name
+DATABASE_URL=mysql://user:password@host:3306/database_name
 
 # 可选：数据库连接池配置
-export DB_MIN_POOL_SIZE=2
-export DB_MAX_POOL_SIZE=10
+DB_MIN_POOL_SIZE=2
+DB_MAX_POOL_SIZE=10
 ```
-
-使用 `./start.sh` 启动时，也可在项目根目录的 `.env.local` 中设置 `YOUTUBE_GEMINI_API_KEY`。启动脚本会将其传给服务进程，同名进程环境变量优先。
 
 ### 3. 初始化数据库
 

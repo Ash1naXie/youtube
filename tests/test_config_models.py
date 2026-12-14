@@ -20,7 +20,7 @@ def test_gemini_uses_environment_key_without_credentials_file(monkeypatch, tmp_p
 
 
 @pytest.mark.parametrize("api_key", [None, "  "])
-def test_gemini_requires_nonempty_environment_key(monkeypatch, tmp_path, api_key):
+def test_gemini_requires_nonempty_key(monkeypatch, api_key):
     monkeypatch.setenv("YOUTUBE_DATA_API_KEY", "yt")
     monkeypatch.setenv("DATABASE_URL", "mysql://u:p@localhost:9030/public_data")
     if api_key is None:
@@ -28,12 +28,28 @@ def test_gemini_requires_nonempty_environment_key(monkeypatch, tmp_path, api_key
     else:
         monkeypatch.setenv("YOUTUBE_GEMINI_API_KEY", api_key)
 
-    dotenv = tmp_path / ".env"
-    dotenv.write_text("YOUTUBE_GEMINI_API_KEY=dotenv-test-key\n", encoding="utf-8")
-    settings = YouTubeCryptoSettings(_env_file=dotenv)
+    settings = YouTubeCryptoSettings(_env_file=None)
 
     with pytest.raises(RuntimeError, match="YOUTUBE_GEMINI_API_KEY"):
         resolve_gemini_api_key(settings)
+
+
+def test_gemini_loads_dotenv_files_with_environment_taking_precedence(monkeypatch, tmp_path):
+    monkeypatch.setenv("YOUTUBE_DATA_API_KEY", "yt")
+    monkeypatch.setenv("DATABASE_URL", "mysql://u:p@localhost:9030/public_data")
+    monkeypatch.delenv("YOUTUBE_GEMINI_API_KEY", raising=False)
+    dotenv = tmp_path / ".env"
+    dotenv_local = tmp_path / ".env.local"
+    dotenv.write_text("YOUTUBE_GEMINI_API_KEY=dotenv-test-key\n", encoding="utf-8")
+    monkeypatch.setitem(YouTubeCryptoSettings.model_config, "env_file", (dotenv, dotenv_local))
+
+    assert resolve_gemini_api_key(YouTubeCryptoSettings.from_env()) == "dotenv-test-key"
+
+    dotenv_local.write_text("YOUTUBE_GEMINI_API_KEY=local-test-key\n", encoding="utf-8")
+    assert resolve_gemini_api_key(YouTubeCryptoSettings.from_env()) == "local-test-key"
+
+    monkeypatch.setenv("YOUTUBE_GEMINI_API_KEY", "environment-test-key")
+    assert resolve_gemini_api_key(YouTubeCryptoSettings.from_env()) == "environment-test-key"
 
 
 def test_default_models_are_flash_lite(monkeypatch):
