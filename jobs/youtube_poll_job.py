@@ -16,6 +16,8 @@ from ..config.config import (
     YouTubeCryptoSettings,
     resolve_gemini_api_key,
 )
+from ..models import YouTubeVideo
+from ..models.transcript import VideoTranscript
 from ..repositories import (
     ResearchViewpointRepository,
     TpStrategyRepository,
@@ -106,7 +108,10 @@ async def _persist_viewpoints(
     )
     await viewpoint_repo.insert_viewpoints(viewpoints)
     if tp_strategy_repo is not None:
-        await tp_strategy_repo.upsert_viewpoints(viewpoints)
+        try:
+            await tp_strategy_repo.upsert_viewpoints(viewpoints)
+        except Exception:
+            logger.exception("Failed to mirror YouTube viewpoints video_id=%s", video.video_id)
     logger.info("Stored %d viewpoints for video_id=%s", len(viewpoints), video.video_id)
 
 
@@ -120,7 +125,11 @@ async def run_polling_iteration() -> None:
     settings = YouTubeCryptoSettings.from_env()
     resolve_gemini_api_key(settings)
     db_pool = await _get_db_pool()
-    tp_strategy_pool = await _get_tp_strategy_db_pool(settings)
+    try:
+        tp_strategy_pool = await _get_tp_strategy_db_pool(settings)
+    except Exception:
+        logger.exception("TP Strategy mirror unavailable")
+        tp_strategy_pool = None
 
     channel_repo = YouTubeChannelRepository(db_pool)
     video_repo = YouTubeVideoRepository(db_pool)
@@ -140,32 +149,23 @@ async def run_polling_iteration() -> None:
 
     now = datetime.now(timezone.utc)
 
-    # Do not make already-ready results wait for the channel crawl (which can take
-    # several minutes across all configured channels).
-    pending_videos = await video_repo.get_pending_videos(limit=ANALYSIS_BATCH_SIZE)
-    logger.info("Found %d already-ready videos for priority analysis", len(pending_videos))
-    for video in pending_videos:
-        transcript = await transcript_repo.get_transcript(video.video_id)
-        if transcript is None or not transcript.ok:
-            continue
-
-        logger.info("Analyzing already-ready video_id=%s", video.video_id)
-        await video_repo.mark_in_progress(video.video_id)
+    async def analyze_ready(video: YouTubeVideo, transcript: VideoTranscript) -> None:
+        if not transcript.is_usable_for(video.duration_seconds):
+            return
+        logger.info("Analyzing video_id=%s", video.video_id)
+        if not await video_repo.mark_in_progress(video.video_id):
+            return
         try:
-            analysis = analysis_service.analyze_video(
-                video=video,
-                transcript_text=transcript.full_text,
-                analysis_version=ANALYSIS_VERSION,
-            )
-            if analysis is None:
-                await video_repo.mark_completed(
-                    video_id=video.video_id,
+            analysis = await analysis_repo.get_existing_analysis(video.video_id, ANALYSIS_VERSION)
+            if analysis is None and not await viewpoint_repo.has_youtube_viewpoints(video.video_id):
+                analysis = analysis_service.analyze_video(
+                    video=video,
+                    transcript_text=transcript.full_text,
                     analysis_version=ANALYSIS_VERSION,
-                    completed_at=datetime.now(timezone.utc),
                 )
-                continue
-            await analysis_repo.insert_analysis(analysis)
-            try:
+                if analysis is not None:
+                    await analysis_repo.insert_analysis(analysis)
+            if analysis is not None:
                 await _persist_viewpoints(
                     video=video,
                     analysis=analysis,
@@ -174,16 +174,22 @@ async def run_polling_iteration() -> None:
                     tp_strategy_repo=tp_strategy_repo,
                     viewpoint_service=viewpoint_service,
                 )
-            except Exception:
-                logger.exception("Viewpoint extraction failed for video_id=%s", video.video_id)
             await video_repo.mark_completed(
                 video_id=video.video_id,
                 analysis_version=ANALYSIS_VERSION,
                 completed_at=datetime.now(timezone.utc),
             )
         except Exception:
-            logger.exception("Priority analysis failed for video_id=%s", video.video_id)
+            logger.exception("Analysis or viewpoint extraction failed for video_id=%s", video.video_id)
             await video_repo.mark_failed(video.video_id)
+
+    # Let existing ready transcripts finish before channel discovery starts.
+    pending_videos = await video_repo.get_pending_videos(limit=ANALYSIS_BATCH_SIZE)
+    logger.info("Found %d already-ready videos for priority analysis", len(pending_videos))
+    for video in pending_videos:
+        transcript = await transcript_repo.get_transcript(video.video_id)
+        if transcript is not None:
+            await analyze_ready(video, transcript)
 
     # Phase 1: Discover recent videos for each active channel
     channels = await channel_repo.get_active_channels()
@@ -394,89 +400,37 @@ async def run_polling_iteration() -> None:
     for decision in selected_decisions:
         video = decision.video
         try:
-            transcript = transcription_service.transcribe(video)
-            await transcript_repo.upsert_transcript(transcript)
-            if transcript.source.startswith("gemini_skipped_"):
-                await video_repo.mark_skipped_untranscribable(
-                    video.video_id,
-                    transcript.source,
-                )
-                logger.info(
-                    "Marked video_id=%s as untranscribable source=%s",
-                    video.video_id,
-                    transcript.source,
-                )
+            checkpoint = await transcript_repo.get_transcript(video.video_id)
+            if checkpoint is not None and checkpoint.is_usable_for(video.duration_seconds):
+                await analyze_ready(video, checkpoint)
                 continue
-            logger.info(
-                "Transcribed video_id=%s score=%s reason=%s ok=%s covered=%ss words=%s",
-                video.video_id,
-                decision.score,
-                decision.reason,
-                transcript.ok,
-                transcript.duration_covered_sec,
-                transcript.word_count,
-            )
+            transcript = transcription_service.transcribe(video, checkpoint=checkpoint)
+            await transcript_repo.upsert_transcript(transcript, duration_seconds=video.duration_seconds)
         except Exception as exc:
             logger.exception("Transcription failed for video_id=%s", video.video_id)
+            await video_repo.record_transcription_failure(video.video_id, exc, settings.transcribe_max_attempts)
+            continue
+
+        if transcript.source.startswith("gemini_skipped_"):
+            await video_repo.mark_skipped_untranscribable(video.video_id, transcript.source)
+            logger.info("Marked video_id=%s as untranscribable source=%s", video.video_id, transcript.source)
+            continue
+        logger.info(
+            "Transcribed video_id=%s score=%s reason=%s ok=%s covered=%ss words=%s",
+            video.video_id,
+            decision.score,
+            decision.reason,
+            transcript.ok,
+            transcript.duration_covered_sec,
+            transcript.word_count,
+        )
+        if not transcript.is_usable_for(video.duration_seconds):
             await video_repo.record_transcription_failure(
                 video.video_id,
-                exc,
+                RuntimeError(f"Incomplete transcript: covered={transcript.duration_covered_sec}s"),
                 settings.transcribe_max_attempts,
             )
-
-    # Phase 2: Run claim-level analysis for pending videos that have a complete transcript.
-    # Analysis reads the stored transcript text (no second video watch, no router pass).
-    pending_videos = await video_repo.get_pending_videos(limit=ANALYSIS_BATCH_SIZE)
-    logger.info("Found %d pending videos for analysis", len(pending_videos))
-
-    for video in pending_videos:
-        transcript = await transcript_repo.get_transcript(video.video_id)
-        if transcript is None:
-            # Not transcribed yet; the transcription stage will handle it on a later pass.
-            continue
-        if not transcript.ok:
-            logger.info(
-                "Video_id=%s has an incomplete transcript; skipping analysis", video.video_id
-            )
             continue
 
-        logger.info("Analyzing video_id=%s", video.video_id)
-        await video_repo.mark_in_progress(video.video_id)
-
-        try:
-            analysis = analysis_service.analyze_video(
-                video=video,
-                transcript_text=transcript.full_text,
-                analysis_version=ANALYSIS_VERSION,
-            )
-            if analysis is None:
-                logger.info(
-                    "Video_id=%s skipped (not substantive)", video.video_id
-                )
-                await video_repo.mark_completed(
-                    video_id=video.video_id,
-                    analysis_version=ANALYSIS_VERSION,
-                    completed_at=datetime.now(timezone.utc),
-                )
-                continue
-
-            await analysis_repo.insert_analysis(analysis)
-            try:
-                await _persist_viewpoints(
-                    video=video,
-                    analysis=analysis,
-                    channel_repo=channel_repo,
-                    viewpoint_repo=viewpoint_repo,
-                    tp_strategy_repo=tp_strategy_repo,
-                    viewpoint_service=viewpoint_service,
-                )
-            except Exception:
-                logger.exception("Viewpoint extraction failed for video_id=%s", video.video_id)
-            await video_repo.mark_completed(
-                video_id=video.video_id,
-                analysis_version=ANALYSIS_VERSION,
-                completed_at=datetime.now(timezone.utc),
-            )
-        except Exception:
-            logger.exception("Analysis failed for video_id=%s", video.video_id)
-            await video_repo.mark_failed(video.video_id)
+        # Make viewpoints available as soon as each transcript is saved.
+        await analyze_ready(video, transcript)

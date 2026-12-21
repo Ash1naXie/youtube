@@ -380,41 +380,33 @@ class VideoAnalysisService:
                 try:
                     chunk_payload = json.loads(_extract_first_json_object(exc.partial_text))
                 except json.JSONDecodeError:
-                    if (
-                        split_depth >= ANALYSIS_MAX_SPLIT_DEPTH
-                        or len(chunk) <= ANALYSIS_MIN_RETRY_CHUNK_CHARS
-                    ):
-                        logger.exception(
-                            "Gemini analysis output remained truncated at minimum chunk "
-                            "video_id=%s chunk=%s/%s chars=%s depth=%s",
-                            video.video_id,
-                            chunk_label,
-                            len(chunks),
-                            len(chunk),
-                            split_depth,
+                    try:
+                        full_text, usage = self._extract_compact_chunk(video, chunk)
+                    except (GeminiOutputTruncatedError, json.JSONDecodeError):
+                        if (
+                            split_depth >= ANALYSIS_MAX_SPLIT_DEPTH
+                            or len(chunk) <= ANALYSIS_MIN_RETRY_CHUNK_CHARS
+                        ):
+                            logger.warning(
+                                "Gemini analysis output remained truncated video_id=%s chunk=%s/%s",
+                                video.video_id, chunk_label, len(chunks),
+                            )
+                            raise exc from None
+                        parts = _split_truncated_chunk(chunk)
+                        if len(parts) < 2:
+                            raise exc from None
+                        logger.warning(
+                            "Splitting truncated analysis chunk video_id=%s chunk=%s/%s parts=%s",
+                            video.video_id, chunk_label, len(chunks), len(parts),
                         )
-                        raise exc
-
-                    parts = _split_truncated_chunk(chunk)
-                    if len(parts) < 2:
-                        raise exc
-                    logger.warning(
-                        "Gemini analysis output truncated; splitting failed chunk "
-                        "video_id=%s chunk=%s/%s chars=%s into=%s depth=%s",
-                        video.video_id,
-                        chunk_label,
-                        len(chunks),
-                        len(chunk),
-                        len(parts),
-                        split_depth + 1,
-                    )
-                    work_items[0:0] = [
-                        (part, f"{chunk_label}.{part_index}", split_depth + 1)
-                        for part_index, part in enumerate(parts, start=1)
-                    ]
-                    if ANALYSIS_CHUNK_COOLDOWN_SECONDS > 0:
-                        time.sleep(ANALYSIS_CHUNK_COOLDOWN_SECONDS)
-                    continue
+                        work_items[0:0] = [
+                            (part, f"{chunk_label}.{part_index}", split_depth + 1)
+                            for part_index, part in enumerate(parts, start=1)
+                        ]
+                        if ANALYSIS_CHUNK_COOLDOWN_SECONDS > 0:
+                            time.sleep(ANALYSIS_CHUNK_COOLDOWN_SECONDS)
+                        continue
+                    logger.info("Recovered truncated analysis video_id=%s chunk=%s", video.video_id, chunk_label)
                 else:
                     full_text = exc.partial_text
                     usage = exc.usage
@@ -503,6 +495,54 @@ class VideoAnalysisService:
             cached_content_token_count=cached_tokens or None,
             elapsed_seconds=elapsed_seconds,
         )
+
+    def _extract_compact_chunk(self, video: YouTubeVideo, chunk: str) -> tuple[str, dict | None]:
+        claim_fields = CLAIM_ANALYSIS_RESPONSE_SCHEMA["properties"]["claims"]["items"]
+        schema = {
+            "type": "object",
+            "required": ["is_substantive", "summary_detailed", "claims"],
+            "properties": {
+                "is_substantive": {"type": "boolean"},
+                "summary_detailed": {"type": "string"},
+                "claims": {
+                    "type": "array",
+                    "maxItems": CLAIM_ANALYSIS_MAX_CLAIMS_PER_CHUNK,
+                    "items": {
+                        "type": "object",
+                        "required": claim_fields["required"],
+                        "properties": {
+                            field: claim_fields["properties"][field]
+                            for field in ("claim_text", "type", "asset", "direction", "verbatim_quote", "timestamp")
+                        },
+                    },
+                },
+            },
+        }
+        prompt = (
+            f"Summarize the speaker's stance in at most two short sentences. Return at most "
+            f"{CLAIM_ANALYSIS_MAX_CLAIMS_PER_CHUNK} concrete claims supported by an exact short "
+            "quote and a transcript timestamp. Use only the transcript. Use an empty claim list "
+            f"if there is no concrete claim. Return one compact JSON object.\n\n"
+            f"Video: {video.title}\nTranscript:\n{chunk}"
+        )
+        try:
+            text, usage = generate_text(
+                api_key=resolve_gemini_api_key(self.settings),
+                model=self.settings.gemini_model,
+                prompt=prompt,
+                max_output_tokens=min(4096, ANALYSIS_MAX_OUTPUT_TOKENS),
+                temperature=0.0,
+                base_url=getattr(self.settings, "gemini_base_url", None),
+                response_mime_type="application/json",
+                response_schema=schema,
+            )
+        except GeminiOutputTruncatedError as exc:
+            text, usage = exc.partial_text, exc.usage
+        payload = json.loads(_extract_first_json_object(text))
+        # The normal merge reads summary_brief too. The compact schema only asks
+        # for one summary so Gemini doesn't have to restate the same claim.
+        payload["summary_brief"] = payload["summary_detailed"]
+        return json.dumps(payload, ensure_ascii=False), usage
 
     def _build_prompt(
         self,

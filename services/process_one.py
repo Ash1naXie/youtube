@@ -76,9 +76,19 @@ async def _build_real_deps() -> Dict[str, Callable[..., Any]]:
     transcript_repo = TranscriptRepository(pool)
     analysis_repo = VideoAnalysisRepository(pool)
 
+    async def transcribe(video):
+        try:
+            checkpoint = await transcript_repo.get_transcript(video.video_id)
+        except Exception:
+            logger.exception("Failed to load transcript for video_id=%s", video.video_id)
+            checkpoint = None
+        if checkpoint is not None and checkpoint.is_usable_for(video.duration_seconds):
+            return checkpoint
+        return transcription_service.transcribe(video, checkpoint=checkpoint)
+
     return {
         "fetch": fetch_service.fetch_recent_videos,
-        "transcribe": transcription_service.transcribe,
+        "transcribe": transcribe,
         "analyze": analysis_service.analyze_video,
         "upsert_tx": transcript_repo.upsert_transcript,
         "insert_an": analysis_repo.insert_analysis,
@@ -105,7 +115,7 @@ async def process_one(url: str, *, _deps: Optional[Dict[str, Callable[..., Any]]
     video = videos[0]
 
     transcript = await _maybe_await(deps["transcribe"](video))
-    if transcript is None or not transcript.ok or not (transcript.full_text or "").strip():
+    if transcript is None:
         raise RuntimeError(f"transcript not available for video_id={video_id}")
 
     # Best-effort transcript persistence; do not fail the request on a DB error.
@@ -113,6 +123,9 @@ async def process_one(url: str, *, _deps: Optional[Dict[str, Callable[..., Any]]
         await _maybe_await(deps["upsert_tx"](transcript))
     except Exception:
         logger.exception("Failed to upsert transcript for video_id=%s", video_id)
+
+    if not transcript.is_usable_for(video.duration_seconds):
+        raise RuntimeError(f"transcript not available for video_id={video_id}")
 
     analysis = await _maybe_await(
         deps["analyze"](video, transcript.full_text, ANALYSIS_VERSION)

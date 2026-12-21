@@ -182,7 +182,7 @@ def test_analyze_splits_only_a_truncated_chunk_and_keeps_prior_results(monkeypat
 
     def fake_generate_text(**kw):
         calls.append(kw)
-        if len(calls) == 2:
+        if len(calls) in (2, 3):
             raise GeminiOutputTruncatedError('{"claims": [', {"totalTokenCount": 18824})
         return _chunk_payload(f"response {len(calls)}"), {"totalTokenCount": 10}
 
@@ -192,9 +192,31 @@ def test_analyze_splits_only_a_truncated_chunk_and_keeps_prior_results(monkeypat
     )
 
     assert result is not None
-    assert len(calls) == 4  # first chunk, failed second chunk, then its two halves
+    assert len(calls) == 5  # first chunk, two failed attempts on the second, then its halves
     assert result.raw_response["chunk_count"] == 3
-    assert result.summary_detailed == "response 1\nresponse 3\nresponse 4"
+    assert result.summary_detailed == "response 1\nresponse 4\nresponse 5"
+
+
+def test_analyze_recovers_truncated_small_chunk_with_compact_schema(monkeypatch):
+    calls = []
+
+    def fake_generate_text(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise GeminiOutputTruncatedError('{"claims": [', None)
+        return json.dumps({
+            "is_substantive": True, "summary_detailed": "compact summary",
+            "claims": [{"claim_text": "Demand will rise", "type": "directional",
+                        "direction": "bullish", "verbatim_quote": "Demand will rise", "timestamp": "00:01"}],
+        }), None
+
+    monkeypatch.setattr(a_mod, "generate_text", fake_generate_text)
+    result = VideoAnalysisService(settings=_Settings()).analyze_video(_video(), "[00:01] claim", "v2")
+
+    assert result.summary_detailed == "compact summary"
+    assert len(result.claims) == 1
+    assert len(calls) == 2
+    assert calls[1]["response_schema"]["properties"]["claims"]["maxItems"] == 1
 
 
 def test_analyze_accepts_complete_json_emitted_before_max_tokens(monkeypatch):

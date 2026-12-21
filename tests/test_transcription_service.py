@@ -2,7 +2,9 @@ from datetime import datetime, timezone
 
 import youtube_crypto.services.transcription_service as ts_mod
 from youtube_crypto.models import YouTubeVideo
+from youtube_crypto.models.transcript import VideoTranscript
 from youtube_crypto.services.transcription_service import TranscriptionService
+from youtube_crypto.utils.gemini_rest import GeminiRetryableError
 
 
 class _Settings:
@@ -118,3 +120,45 @@ def test_transcribe_skips_direct_gemini_for_overlong_video(monkeypatch):
     assert transcript.ok is False
     assert transcript.word_count == 0
     assert transcript.duration_covered_sec == 0
+
+
+def test_transcribe_resumes_saved_progress_in_the_original_time_range(monkeypatch):
+    calls = []
+
+    def fake(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise GeminiRetryableError("Gemini stream interrupted")
+        return "[03:00] repeated sentence\n[03:15] more\n[03:39] closing", None
+
+    monkeypatch.setattr(ts_mod, "generate_from_video", fake)
+    saved = VideoTranscript(
+        video_id="vid1", full_text="previous transcript", language="en",
+        segments=[{"start": 0, "text": "intro"}, {"start": 182, "text": "previous sentence"}],
+        duration_covered_sec=182,
+    )
+    transcript = TranscriptionService(settings=_Settings()).transcribe(_video(222), checkpoint=saved)
+
+    assert transcript.ok
+    assert [segment["start"] for segment in transcript.segments] == [0, 182, 195, 219]
+    assert [(call["start_offset"], call["end_offset"]) for call in calls] == [(174, 222), (174, 222)]
+
+
+def test_transcribe_rejects_hallucinated_overrun_and_preserves_partial_progress(monkeypatch):
+    responses = iter([
+        ("[00:00] opening\n[02:17] last valid sentence", None),
+        ("[02:20] text\n[19:40:57] impossible timestamp", None),
+    ])
+
+    def fake(**kwargs):
+        try:
+            return next(responses)
+        except StopIteration:
+            raise GeminiRetryableError("Gemini stream interrupted") from None
+
+    monkeypatch.setattr(ts_mod, "generate_from_video", fake)
+    transcript = TranscriptionService(settings=_Settings()).transcribe(_video(222))
+
+    assert not transcript.ok
+    assert transcript.duration_covered_sec == 137
+    assert "impossible" not in transcript.full_text

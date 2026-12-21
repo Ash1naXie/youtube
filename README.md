@@ -110,17 +110,18 @@ uv run python -m youtube_crypto
    - 转录前先做价值筛选和分类配额：政治/地缘 40%，宏观/市场 30%，商业科技 20%，加密 10%
    - 默认每天最多新增 50 条 transcript；如果当天已经处理过，会自动向下补候选，不会重复转录已有 transcript 的视频
    - 用 Gemini（`YOUTUBE_TRANSCRIBE_MODEL`，默认 `gemini-2.5-flash-lite`）转出带时间戳的逐字稿
-   - 长视频会自动「续写」补齐，并做覆盖度校验；不达标记 `coverage_ok=false`，不进入分析
+   - 转录不足时请求缺失片段，使用原视频时间戳续写。已获得的有效进度会保存给下一轮重试
+   - 覆盖率校验同时检查末尾覆盖和时间戳越界，通过后写入 `coverage_ok=true`
    - 写入 `youtube_crypto_video_transcripts` 表（与分析解耦，是分析读取的唯一底稿）
 
 3. **分析视频（claim 抽取）**
-   - 选取 `pending/failed` 且已有合格字幕（`coverage_ok=true`）的视频
+   - 先处理库里已有合格字幕的视频。新转录通过校验后立即分析和提取观点
    - 调用 Gemini（`YOUTUBE_GEMINI_MODEL`，默认 `gemini-2.5-flash-lite`），**输入是字幕文本**（不再二次观看视频、不再单独跑 router 分类）
    - 返回结构化 JSON：`claims[]`（可证伪观点：资产/方向/目标位/时间窗/原话/时间戳/验证条件）、`events_referenced`、`catalysts_mentioned` 等，并保留旧字段（摘要/情绪/Token/叙事）向后兼容
 
 4. **存储结果**
    - 将分析结果写入 `youtube_crypto_video_analyses` 表（新增 `claims_json` 等列）
-   - 更新视频状态为 `completed`
+   - 观点提取完成后更新视频状态为 `completed`。提取失败时保留已写入的分析，供下一轮重试
    - 记录 token 用量和处理耗时
 
 ## 数据表结构
