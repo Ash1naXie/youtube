@@ -15,6 +15,7 @@ __pycache__/
 
 # Local/editor files and runtime output
 *.log
+logs/*.pid
 .DS_Store
 .vscode/
 .idea/
