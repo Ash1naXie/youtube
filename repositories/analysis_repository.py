@@ -90,9 +90,35 @@ class VideoAnalysisRepository:
     def __init__(self, db_pool: aiomysql.Pool):
         self.db_pool = db_pool
 
+    async def get_existing_analysis(self, video_id: str, version: str) -> VideoAnalysis | None:
+        """Read the saved summary when a poll resumes viewpoint extraction."""
+        sql = """
+            SELECT video_id, analysis_version, COALESCE(model_name, '') AS model_name,
+                   COALESCE(summary_brief, '') AS summary_brief, summary_detailed
+            FROM youtube_crypto_video_analyses
+            WHERE video_id = %s AND analysis_version = %s
+            ORDER BY created_at DESC
+            LIMIT 1
+        """
+        async with self.db_pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute(sql, (video_id, version))
+                row = await cur.fetchone()
+        return VideoAnalysis(**row) if row else None
+
     async def insert_analysis(self, analysis: VideoAnalysis) -> None:
-        """Insert a new analysis row for a video."""
+        """Insert a new analysis row for a video; tolerate a prior successful write.
+
+        The polling process can be interrupted after the analysis row is written but
+        before the video status is marked completed.  Treat that retry as idempotent
+        so the status transition and downstream viewpoint stage can still finish.
+        """
         params = _insert_params(analysis)
         async with self.db_pool.acquire() as conn:
             async with conn.cursor() as cur:
-                await cur.execute(INSERT_SQL, params)
+                try:
+                    await cur.execute(INSERT_SQL, params)
+                except Exception as exc:  # noqa: BLE001 - only duplicate keys are safe
+                    message = str(exc)
+                    if "Duplicate" not in message and "PRIMARY" not in message and "Unique" not in message:
+                        raise

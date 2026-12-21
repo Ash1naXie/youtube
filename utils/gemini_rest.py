@@ -23,6 +23,23 @@ logger = logging.getLogger(__name__)
 
 _RETRYABLE = (429, 500, 503)
 _DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com"
+_TRANSPORT_ERRORS = (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError)
+
+
+class GeminiRetryableError(RuntimeError):
+    """Temporary provider or transport failure with no usable response."""
+
+
+class GeminiOutputTruncatedError(RuntimeError):
+    """Gemini stopped at its output limit before confirming a complete response."""
+
+    def __init__(self, partial_text: str, usage: Optional[dict]):
+        self.partial_text = partial_text
+        self.usage = usage
+        total = usage.get("totalTokenCount") if usage else None
+        super().__init__(
+            f"Gemini output truncated: finishReason=MAX_TOKENS total_tokens={total}"
+        )
 
 
 def _endpoint(model: str, key: str, base_url: Optional[str] = None) -> str:
@@ -35,10 +52,20 @@ def _generate_endpoint(model: str, key: str, base_url: Optional[str] = None) -> 
     return f"{base}/v1beta/models/{model}:generateContent?key={key}"
 
 
-def _stream_request(url: str, body: dict, max_retries: int, timeout: tuple) -> Tuple[str, Optional[dict]]:
+def _stream_request(
+    url: str,
+    body: dict,
+    max_retries: int,
+    timeout: tuple,
+    *,
+    allow_max_tokens: bool = False,
+) -> Tuple[str, Optional[dict]]:
     """POST a streaming request and accumulate (full_text, usage_metadata)."""
     for attempt in range(max_retries):
-        resp = requests.post(url, json=body, timeout=timeout, stream=True)
+        try:
+            resp = requests.post(url, json=body, timeout=timeout, stream=True)
+        except _TRANSPORT_ERRORS as exc:
+            raise GeminiRetryableError(f"Gemini connection interrupted ({type(exc).__name__})") from None
         if resp.status_code in _RETRYABLE:
             wait = 20 * (attempt + 1)
             logger.warning(
@@ -54,46 +81,63 @@ def _stream_request(url: str, body: dict, max_retries: int, timeout: tuple) -> T
         text_parts: list[str] = []
         usage: Optional[dict] = None
         finish_reasons: list[str] = []
-        for line in resp.iter_lines(decode_unicode=True):
-            if not line or not line.startswith("data:"):
-                continue
-            payload = line[5:].strip()
-            try:
-                chunk: Any = json.loads(payload)
-            except ValueError:
-                continue
-            for cand in chunk.get("candidates", []):
-                finish_reason = cand.get("finishReason")
-                if finish_reason:
-                    finish_reasons.append(str(finish_reason))
-                for part in cand.get("content", {}).get("parts", []):
-                    if "text" in part:
-                        text_parts.append(part["text"])
-            if chunk.get("usageMetadata"):
-                usage = chunk["usageMetadata"]
+        try:
+            for line in resp.iter_lines(decode_unicode=True):
+                if not line or not line.startswith("data:"):
+                    continue
+                try:
+                    chunk: Any = json.loads(line[5:].strip())
+                except ValueError:
+                    continue
+                for cand in chunk.get("candidates", []):
+                    if finish_reason := cand.get("finishReason"):
+                        finish_reasons.append(str(finish_reason))
+                    text_parts.extend(
+                        part["text"] for part in cand.get("content", {}).get("parts", []) if "text" in part
+                    )
+                if chunk.get("usageMetadata"):
+                    usage = chunk["usageMetadata"]
+        except _TRANSPORT_ERRORS as exc:
+            if allow_max_tokens and text_parts and not finish_reasons:
+                return "".join(text_parts).rpartition("\n")[0], {**(usage or {}), "finishReason": "INTERRUPTED"}
+            if not finish_reasons:
+                raise GeminiRetryableError(f"Gemini stream interrupted ({type(exc).__name__})") from None
         if "MAX_TOKENS" in finish_reasons:
-            total = usage.get("totalTokenCount") if usage else None
-            raise RuntimeError(f"Gemini output truncated: finishReason=MAX_TOKENS total_tokens={total}")
+            if allow_max_tokens:
+                # A transcript can continue from its final timestamp, so preserve the
+                # streamed text instead of discarding it as an exception.
+                usage = dict(usage or {})
+                usage["finishReason"] = "MAX_TOKENS"
+                return "".join(text_parts), usage
+            raise GeminiOutputTruncatedError("".join(text_parts), usage)
         if not finish_reasons:
+            if allow_max_tokens and text_parts:
+                return "".join(text_parts).rpartition("\n")[0], {**(usage or {}), "finishReason": "INTERRUPTED"}
             wait = 20 * (attempt + 1)
             message = "Gemini stream ended without finishReason; treating response as incomplete"
             if attempt + 1 < max_retries:
                 logger.warning("%s, waiting %ss (attempt %d/%d)", message, wait, attempt + 1, max_retries)
                 time.sleep(wait)
                 continue
-            raise RuntimeError(message)
+            raise GeminiRetryableError(message)
         bad_finish = [reason for reason in finish_reasons if reason != "STOP"]
         if bad_finish:
             raise RuntimeError(f"Gemini finished without STOP: finishReason={bad_finish[-1]}")
         return "".join(text_parts), usage
 
-    raise RuntimeError(f"Gemini exhausted {max_retries} retries (last status was retryable or incomplete)")
+    raise GeminiRetryableError(f"Gemini exhausted {max_retries} retries (last status was retryable or incomplete)")
 
 
 def _generate_request(url: str, body: dict, max_retries: int, timeout: tuple) -> Tuple[str, Optional[dict]]:
     """POST a non-streaming request and return (full_text, usage_metadata)."""
     for attempt in range(max_retries):
-        resp = requests.post(url, json=body, timeout=timeout)
+        try:
+            resp = requests.post(url, json=body, timeout=timeout)
+        except _TRANSPORT_ERRORS as exc:
+            if attempt + 1 >= max_retries:
+                raise GeminiRetryableError(f"Gemini connection interrupted ({type(exc).__name__})") from None
+            time.sleep(min(2 ** attempt, 10))
+            continue
         if resp.status_code in _RETRYABLE:
             wait = 20 * (attempt + 1)
             logger.warning(
@@ -123,8 +167,7 @@ def _generate_request(url: str, body: dict, max_retries: int, timeout: tuple) ->
 
         usage = payload.get("usageMetadata")
         if "MAX_TOKENS" in finish_reasons:
-            total = usage.get("totalTokenCount") if usage else None
-            raise RuntimeError(f"Gemini output truncated: finishReason=MAX_TOKENS total_tokens={total}")
+            raise GeminiOutputTruncatedError("".join(text_parts), usage)
         if not finish_reasons:
             raise RuntimeError("Gemini response missing finishReason; treating response as incomplete")
         bad_finish = [reason for reason in finish_reasons if reason != "STOP"]
@@ -147,14 +190,21 @@ def generate_from_video(
     connect_timeout: float = 30.0,
     read_timeout: float = 600.0,
     base_url: Optional[str] = None,
+    start_offset: int | None = None,
+    end_offset: int | None = None,
 ) -> Tuple[str, Optional[dict]]:
     """Send a YouTube video URL + prompt to Gemini and stream back (full_text, usage)."""
     url = _endpoint(model, api_key, base_url)
+    video_part: dict[str, Any] = {"file_data": {"file_uri": video_url}}
+    if start_offset is not None and end_offset is not None:
+        video_part["videoMetadata"] = {
+            "startOffset": f"{start_offset}s", "endOffset": f"{end_offset}s", "fps": 0.5,
+        }
     body = {
         "contents": [
             {
                 "parts": [
-                    {"file_data": {"file_uri": video_url}},
+                    video_part,
                     {"text": prompt},
                 ]
             }
@@ -164,7 +214,13 @@ def generate_from_video(
             "temperature": temperature,
         },
     }
-    return _stream_request(url, body, max_retries, (connect_timeout, read_timeout))
+    return _stream_request(
+        url,
+        body,
+        max_retries,
+        (connect_timeout, read_timeout),
+        allow_max_tokens=True,
+    )
 
 
 def generate_text(
@@ -176,7 +232,7 @@ def generate_text(
     temperature: float = 0.2,
     max_retries: int = 5,
     connect_timeout: float = 30.0,
-    read_timeout: float = 600.0,
+    read_timeout: float = 120.0,
     base_url: Optional[str] = None,
     response_mime_type: Optional[str] = None,
     response_schema: Optional[dict] = None,

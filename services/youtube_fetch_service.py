@@ -1,7 +1,7 @@
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional
+from typing import Dict, List, Optional, Sequence
 
 import requests
 
@@ -12,6 +12,14 @@ logger = logging.getLogger(__name__)
 
 
 YOUTUBE_API_BASE = "https://www.googleapis.com/youtube/v3"
+_KEY_UNAVAILABLE_REASONS = {
+    "quotaExceeded",
+    "dailyLimitExceeded",
+    "userRateLimitExceeded",
+    "keyInvalid",
+    "ipRefererBlocked",
+    "accessNotConfigured",
+}
 
 
 def _parse_rfc3339(dt_str: str) -> datetime:
@@ -70,6 +78,62 @@ class YouTubeFetchService:
     """
 
     api_key: str
+    fallback_api_keys: Sequence[str] = ()
+
+    def __post_init__(self) -> None:
+        self._api_keys = tuple(
+            key for key in (self.api_key, *self.fallback_api_keys) if key
+        )
+        if not self._api_keys:
+            raise ValueError("At least one YouTube Data API key is required")
+        self._active_key_index = 0
+
+    @staticmethod
+    def _key_unavailable_reason(response: requests.Response) -> Optional[str]:
+        """Return a safe reason when a response is specific to this API key."""
+        if response.status_code not in (400, 401, 403):
+            return None
+        try:
+            error = response.json().get("error", {})
+            errors = error.get("errors") or []
+        except ValueError:
+            return None
+
+        for item in errors:
+            reason = str(item.get("reason") or "")
+            if reason in _KEY_UNAVAILABLE_REASONS:
+                return reason
+
+        message = str(error.get("message") or "").lower()
+        if "api key" in message and ("invalid" in message or "not valid" in message):
+            return "keyInvalid"
+        return None
+
+    def _get(self, path: str, params: Dict[str, str], timeout: int) -> requests.Response:
+        """GET with failover for quota, rate-limit, and invalid-key responses."""
+        last_response: Optional[requests.Response] = None
+        key_count = len(self._api_keys)
+        for offset in range(key_count):
+            key_index = (self._active_key_index + offset) % key_count
+            api_key = self._api_keys[key_index]
+            request_params = {**params, "key": api_key}
+            response = requests.get(f"{YOUTUBE_API_BASE}{path}", params=request_params, timeout=timeout)
+            unavailable_reason = self._key_unavailable_reason(response)
+            if unavailable_reason is None:
+                self._active_key_index = key_index
+                return response
+
+            last_response = response
+            if offset < key_count - 1:
+                logger.warning(
+                    "YouTube Data API key %d/%d is unavailable (%s); switching to the next key",
+                    key_index + 1,
+                    key_count,
+                    unavailable_reason,
+                )
+
+        assert last_response is not None
+        return last_response
 
     def resolve_channel_id_from_handle(self, handle: str) -> str:
         """
@@ -85,9 +149,8 @@ class YouTubeFetchService:
         params = {
             "part": "id",
             "forHandle": normalized,
-            "key": self.api_key,
         }
-        resp = requests.get(f"{YOUTUBE_API_BASE}/channels", params=params, timeout=10)
+        resp = self._get("/channels", params, timeout=10)
         resp.raise_for_status()
         data = resp.json()
 
@@ -101,6 +164,28 @@ class YouTubeFetchService:
 
         return channel_id
 
+    def get_channel_image_from_handle(self, handle: str) -> str:
+        """Return the preferred YouTube-hosted avatar URL for a channel handle."""
+        if not handle:
+            raise ValueError("Handle is required to fetch a channel image")
+
+        resp = self._get(
+            "/channels",
+            {"part": "snippet", "forHandle": handle.lstrip("@")},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        items = resp.json().get("items") or []
+        if not items:
+            raise ValueError(f"No channel found for handle={handle.lstrip('@')}")
+
+        thumbnails = (items[0].get("snippet") or {}).get("thumbnails") or {}
+        for size in ("maxres", "standard", "high", "medium", "default"):
+            image_url = (thumbnails.get(size) or {}).get("url")
+            if image_url:
+                return image_url
+        raise ValueError(f"No channel image found for handle={handle.lstrip('@')}")
+
     def get_uploads_playlist_id(self, channel_id: str) -> str:
         """
         Use channels.list to get the uploads playlist ID for a channel.
@@ -108,9 +193,8 @@ class YouTubeFetchService:
         params = {
             "part": "contentDetails",
             "id": channel_id,
-            "key": self.api_key,
         }
-        resp = requests.get(f"{YOUTUBE_API_BASE}/channels", params=params, timeout=10)
+        resp = self._get("/channels", params, timeout=10)
         try:
             resp.raise_for_status()
         except requests.HTTPError:
@@ -146,9 +230,8 @@ class YouTubeFetchService:
         params = {
             "part": "statistics",
             "id": channel_id,
-            "key": self.api_key,
         }
-        resp = requests.get(f"{YOUTUBE_API_BASE}/channels", params=params, timeout=10)
+        resp = self._get("/channels", params, timeout=10)
         try:
             resp.raise_for_status()
         except requests.HTTPError:
@@ -192,14 +275,11 @@ class YouTubeFetchService:
                 "part": "contentDetails,snippet",
                 "playlistId": uploads_playlist_id,
                 "maxResults": 50,
-                "key": self.api_key,
             }
             if page_token:
                 params["pageToken"] = page_token
 
-            resp = requests.get(
-                f"{YOUTUBE_API_BASE}/playlistItems", params=params, timeout=15
-            )
+            resp = self._get("/playlistItems", params, timeout=15)
             try:
                 resp.raise_for_status()
             except requests.HTTPError:
@@ -257,11 +337,8 @@ class YouTubeFetchService:
             params = {
                 "part": "snippet,contentDetails,statistics",
                 "id": ",".join(batch_ids),
-                "key": self.api_key,
             }
-            resp = requests.get(
-                f"{YOUTUBE_API_BASE}/videos", params=params, timeout=15
-            )
+            resp = self._get("/videos", params, timeout=15)
             try:
                 resp.raise_for_status()
             except requests.HTTPError:

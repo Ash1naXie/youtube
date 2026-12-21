@@ -20,3 +20,8 @@ def test_unknown_duration_ok_when_has_text():
 
 def test_empty_segments_not_ok():
     assert compute_coverage([], 1800)["ok"] is False
+
+
+def test_timestamp_past_video_length_does_not_pass_coverage():
+    segs = [{"start": 0, "text": "start"}, {"start": 70857, "text": "implausible"}]
+    assert compute_coverage(segs, 624)["ok"] is False
