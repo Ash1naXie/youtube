@@ -71,6 +71,27 @@ uv run python -m youtube_crypto
 
 按 `Ctrl+C` 停止程序。
 
+### 5. 运行产品观点发布
+
+在发布进程的环境或 `.env.local` 设置 `YOUTUBE_PREDX_DATABASE_URL`，使用有
+`predx_news` 读写权限的 PostgreSQL 连接。Doris 连接沿用上面的配置。将发布进程与
+视频轮询进程分别托管，让已经生成的观点在采集或模型调用失败时也能继续发布。
+
+```bash
+uv run python -m youtube_crypto.jobs.viewpoint_publication --watch --apply
+```
+
+发布进程每五分钟核对最近七天的 YouTube 观点，以原始观点 ID 和来源链接去重，
+保留原始发布时间。产品库写入失败后，下轮会重新核对并补齐缺失记录。每轮日志包含
+扫描、已存在、补录及拒绝的记录数。观点入库后由产品的向量、事件和市场匹配任务继续处理。
+首次部署或停机超过七天时，可通过 `--since` 指定更早的开始时间并执行一次补录。
+下面的命令先执行只读核对，确认范围后添加 `--apply` 即可写入。
+
+```bash
+uv run python -m youtube_crypto.jobs.viewpoint_publication \
+  --since 2026-12-19T00:00:00+08:00 --before 2026-12-22T00:00:00+08:00
+```
+
 ## 配置说明
 
 ### 环境变量

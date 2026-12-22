@@ -26,6 +26,31 @@ class ResearchViewpointRepository:
                 await cur.execute(sql, (video_id,))
                 return await cur.fetchone() is not None
 
+    async def list_for_publication(
+        self,
+        *,
+        since: datetime,
+        before: datetime,
+        cursor: tuple[datetime, str],
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """Read YouTube viewpoints in stable capture order, independent of send_flag."""
+        sql = """
+            SELECT viewpoint_id, source_id, source_url, source_author_handle,
+                   source_published_at, captured_at, title, core_judgment
+            FROM research_viewpoint
+            WHERE source_type = 'Youtube'
+              AND captured_at >= %s AND captured_at < %s
+              AND (captured_at > %s OR (captured_at = %s AND viewpoint_id > %s))
+            ORDER BY captured_at, viewpoint_id
+            LIMIT %s
+        """
+        captured_at, viewpoint_id = cursor
+        async with self.db_pool.acquire() as conn:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute(sql, (since, before, captured_at, captured_at, viewpoint_id, limit))
+                return list(await cur.fetchall())
+
     async def get_unprocessed_analyses_for_date(self, analysis_date: date) -> list[dict[str, Any]]:
         sql = """
             SELECT a.video_id, a.summary_detailed, v.channel_id, v.title,
